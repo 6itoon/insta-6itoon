@@ -20,7 +20,7 @@
 #import <string.h>
 
 #define I6_NAME    @"6itoonGram"
-#define I6_VERSION @"1.2"
+#define I6_VERSION @"1.2.1"
 
 #pragma mark - Prefs
 
@@ -133,6 +133,14 @@ static void InstallHook(Class cls, Method m, HookKind kind, NSString *pref, NSSt
     if (kind != HookReturnNo && r != 'v') return;          // no-op / confirm only on void methods
     if (kind == HookReturnNo && !strchr("BcC", r)) return; // return NO only on BOOL methods
     if (!ArgsSupported(m)) return;
+    if (kind != HookConfirm) {
+        unsigned na = method_getNumberOfArguments(m);
+        for (unsigned i = 2; i < na; i++) {
+            char t[128]; method_getArgumentType(m, i, t, sizeof t);
+            const char *q = t; while (*q && strchr("rnNoORVA", *q)) q++;
+            if (q[0] == '@' && q[1] == '?') return; // has a block argument
+        }
+    }
 
     SEL sel = method_getName(m);
     Fn6 orig = (Fn6)method_getImplementation(m);
@@ -149,9 +157,10 @@ static void InstallHook(Class cls, Method m, HookKind kind, NSString *pref, NSSt
         if (kind == HookNoop || kind == HookReturnNo) return 0;
 
         // HookConfirm. Nested hooked calls (subclass → super, view → handler) pass straight through.
-        if (gBypassConfirm) return orig(self, sel, a, b, c, d, e, f);
+        if (gBypassConfirm || !NSThread.isMainThread) return orig(self, sel, a, b, c, d, e, f);
         UIViewController *vc = TopVC();
-        if (!vc || [vc isKindOfClass:UIAlertController.class]) return orig(self, sel, a, b, c, d, e, f);
+        if (!vc || [vc isKindOfClass:UIAlertController.class] || vc.isBeingPresented || vc.isBeingDismissed || !vc.view.window)
+            return orig(self, sel, a, b, c, d, e, f);
 
         RetainArgs(objMask, a, b, c, d, e, f);
         CFTypeRef keepSelf = CFBridgingRetain(self);
@@ -486,8 +495,10 @@ static NSArray<UIView *> *MediaRoots(UIView *btn, I6BtnKind kind) {
         NSIndexPath *ip = cell && cv ? [cv indexPathForCell:cell] : nil;
         if (ip) {
             NSMutableArray *out = [NSMutableArray array];
-            for (UICollectionViewCell *c in cv.visibleCells)
-                if ([cv indexPathForCell:c].section == ip.section) [out addObject:c];
+            for (UICollectionViewCell *c in cv.visibleCells) {
+                NSIndexPath *cip = [cv indexPathForCell:c];
+                if (cip && cip.section == ip.section) [out addObject:c];
+            }
             if (out.count) return out;
         }
     }
@@ -585,10 +596,10 @@ static void LayoutDownloadButton(UIView *host, I6BtnKind kind) {
     UIButton *b = objc_getAssociatedObject(host, &kI6BtnKey);
     if (!Pref(kDLButton)) { b.hidden = YES; return; }
     UIView *parent = kind == I6BtnFeed ? host : host.superview;
-    if (!parent || host.bounds.size.width < 1) return;
+    if (!parent || !host.window || host.bounds.size.width < 1) { b.hidden = YES; return; }
     if (!b) { b = MakeDownloadButton(kind); objc_setAssociatedObject(host, &kI6BtnKey, b, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     if (b.superview != parent) [parent addSubview:b];
-    b.hidden = NO;
+    b.hidden = host.hidden || host.alpha < 0.01;
     BOOL rtl = host.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
     CGRect f = host.frame;
     switch (kind) {
@@ -1027,7 +1038,10 @@ __attribute__((constructor)) static void I6Init(void) {
     @try { InstallAllHooks(); } @catch (__unused id e) {}
 
     void (^attach)(NSNotification *) = ^(NSNotification *n) {
-        if ([n.object isKindOfClass:UIWindow.class]) [I6Handler.shared attachToWindow:n.object];
+        if (![n.object isKindOfClass:UIWindow.class]) return;
+        NSString *cn = NSStringFromClass([n.object class]);
+        if ([cn containsString:@"Keyboard"] || [cn containsString:@"TextEffects"] || [cn containsString:@"RemoteKeyboard"]) return;
+        [I6Handler.shared attachToWindow:n.object];
     };
     [NSNotificationCenter.defaultCenter addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:attach];
     [NSNotificationCenter.defaultCenter addObserverForName:UIWindowDidBecomeVisibleNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:attach];
