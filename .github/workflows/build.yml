@@ -20,7 +20,7 @@ jobs:
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun -sdk iphoneos clang -arch arm64 -isysroot "$SDK" \
             -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -O2 \
-            -framework Foundation -framework UIKit -framework Photos -framework AVFoundation \
+            -framework Foundation -framework UIKit -framework Photos -framework AVFoundation -framework CoreGraphics \
             -install_name @rpath/insta6itoon.dylib \
             -o insta6itoon.dylib Tweak.m
           ldid -S insta6itoon.dylib 2>/dev/null || codesign -f -s - insta6itoon.dylib
