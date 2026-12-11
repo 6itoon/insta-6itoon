@@ -1,0 +1,45 @@
+name: Build insta 6itoon
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Optional: direct link to a DECRYPTED Instagram .ipa (to get a ready-to-sideload IPA)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun -sdk iphoneos clang -arch arm64 -isysroot "$SDK" \
+            -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -O2 \
+            -framework Foundation -framework UIKit -framework Photos -framework AVFoundation \
+            -install_name @rpath/insta6itoon.dylib \
+            -o insta6itoon.dylib Tweak.m
+          ldid -S insta6itoon.dylib 2>/dev/null || codesign -f -s - insta6itoon.dylib
+          file insta6itoon.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: insta6itoon-dylib
+          path: insta6itoon.dylib
+
+      - name: Inject into IPA (optional)
+        if: ${{ github.event.inputs.ipa_url != '' }}
+        run: |
+          pip3 install --break-system-packages https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+          curl -L -o Instagram.ipa "${{ github.event.inputs.ipa_url }}"
+          cyan -i Instagram.ipa -o Instagram-6itoon.ipa -f insta6itoon.dylib -n "Instagram 6itoon"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event.inputs.ipa_url != '' }}
+        with:
+          name: Instagram-6itoon-ipa
+          path: Instagram-6itoon.ipa
