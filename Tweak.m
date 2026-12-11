@@ -20,7 +20,7 @@
 #import <string.h>
 
 #define I6_NAME    @"6itoonGram"
-#define I6_VERSION @"1.1"
+#define I6_VERSION @"1.2"
 
 #pragma mark - Prefs
 
@@ -30,6 +30,7 @@ static NSString *const kHideTyping = @"i6_hide_typing";
 static NSString *const kConfLike   = @"i6_confirm_like";
 static NSString *const kConfFollow = @"i6_confirm_follow";
 static NSString *const kDownload   = @"i6_download";
+static NSString *const kDLButton   = @"i6_download_button";
 
 static BOOL Pref(NSString *key) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
@@ -217,6 +218,8 @@ static void HookClass(Class cls, const HookSpec *specs, int nSpecs, const SEL *s
     free(methods);
 }
 
+static void MaybeHookLayout(Class cls, const char *name);
+
 static void InstallAllHooks(void) {
     static const HookSpec specs[] = {
         // Direct: hide seen
@@ -254,7 +257,9 @@ static void InstallAllHooks(void) {
         const char **names = objc_copyClassNamesForImage(path, &cc);
         for (unsigned c = 0; c < cc; c++) {
             Class cls = objc_getClass(names[c]);
-            if (cls) HookClass(cls, specs, nSpecs, sels);
+            if (!cls) continue;
+            HookClass(cls, specs, nSpecs, sels);
+            MaybeHookLayout(cls, names[c]);
         }
         free(names);
     }
@@ -277,6 +282,8 @@ static NSURL *TempFile(NSString *ext) {
             [NSString stringWithFormat:@"6itoonGram-%@.%@", NSUUID.UUID.UUIDString, ext]]];
 }
 
+typedef NS_ENUM(int, I6Deliver) { I6DeliverPhotos, I6DeliverShare, I6DeliverAudio };
+
 static void SaveFileToPhotos(NSURL *file, BOOL video) {
     [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:^(PHAuthorizationStatus st) {
         if (st != PHAuthorizationStatusAuthorized && st != PHAuthorizationStatusLimited) {
@@ -296,48 +303,83 @@ static void SaveFileToPhotos(NSURL *file, BOOL video) {
     }];
 }
 
-static void ExportAsset(AVAsset *asset, NSURL *tmp) {
-    AVAssetExportSession *ex = [AVAssetExportSession exportSessionWithAsset:asset presetName:AVAssetExportPresetHighestQuality];
-    if (!ex) { Toast(@"این ویدیو قابل ذخیره نیست"); return; }
-    ex.outputURL = tmp;
-    ex.outputFileType = AVFileTypeMPEG4;
-    Toast(@"در حال ذخیره ویدیو…");
-    [ex exportAsynchronouslyWithCompletionHandler:^{
-        if (ex.status == AVAssetExportSessionStatusCompleted) SaveFileToPhotos(tmp, YES);
-        else Toast([NSString stringWithFormat:@"خطا: %@", ex.error.localizedDescription ?: @"export"]);
-    }];
+static void ShareFile(NSURL *file) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *vc = TopVC();
+        if (!vc) return;
+        UIActivityViewController *a = [[UIActivityViewController alloc] initWithActivityItems:@[file] applicationActivities:nil];
+        a.completionWithItemsHandler = ^(UIActivityType t, BOOL done, NSArray *items, NSError *e) {
+            [NSFileManager.defaultManager removeItemAtURL:file error:nil];
+        };
+        a.popoverPresentationController.sourceView = vc.view;
+        a.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(vc.view.bounds), CGRectGetMidY(vc.view.bounds), 1, 1);
+        [vc presentViewController:a animated:YES completion:nil];
+    });
 }
 
-static void SaveVideo(AVPlayerItem *item) {
+// Gets the playing video as a local .mp4 (direct download when possible, otherwise exports what the player loaded)
+static void ObtainVideoFile(AVPlayerItem *item, void (^done)(NSURL *file)) {
     AVAsset *asset = item.asset;
     NSURL *tmp = TempFile(@"mp4");
+    void (^export)(void) = ^{
+        AVAssetExportSession *ex = [AVAssetExportSession exportSessionWithAsset:asset presetName:AVAssetExportPresetHighestQuality];
+        if (!ex) { Toast(@"این ویدیو قابل ذخیره نیست"); return; }
+        ex.outputURL = tmp;
+        ex.outputFileType = AVFileTypeMPEG4;
+        [ex exportAsynchronouslyWithCompletionHandler:^{
+            if (ex.status == AVAssetExportSessionStatusCompleted) done(tmp);
+            else Toast([NSString stringWithFormat:@"خطا: %@", ex.error.localizedDescription ?: @"export"]);
+        }];
+    };
+    Toast(@"در حال دانلود…");
     if ([asset isKindOfClass:AVURLAsset.class]) {
         NSURL *u = ((AVURLAsset *)asset).URL;
         if ([u.scheme.lowercaseString hasPrefix:@"http"]) {
-            Toast(@"در حال دانلود…");
             [[NSURLSession.sharedSession downloadTaskWithURL:u completionHandler:^(NSURL *loc, NSURLResponse *resp, NSError *err) {
                 NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 200;
-                if (!loc || code >= 400) { ExportAsset(asset, tmp); return; } // fall back to exporting what is loaded
-                [NSFileManager.defaultManager moveItemAtURL:loc toURL:tmp error:nil];
-                SaveFileToPhotos(tmp, YES);
+                if (!loc || code >= 400 || ![NSFileManager.defaultManager moveItemAtURL:loc toURL:tmp error:nil]) { export(); return; }
+                done(tmp);
             }] resume];
             return;
         }
-        if (u.isFileURL && [NSFileManager.defaultManager copyItemAtURL:u toURL:tmp error:nil]) {
-            SaveFileToPhotos(tmp, YES);
-            return;
-        }
+        if (u.isFileURL && [NSFileManager.defaultManager copyItemAtURL:u toURL:tmp error:nil]) { done(tmp); return; }
     }
-    ExportAsset(asset, tmp);
+    export();
 }
 
-static void SaveImage(UIImage *img) {
+static void ExtractAudio(NSURL *video, void (^done)(NSURL *file)) {
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:video options:nil];
+    AVAssetExportSession *ex = [AVAssetExportSession exportSessionWithAsset:asset presetName:AVAssetExportPresetAppleM4A];
+    if (!ex) { Toast(@"این ویدیو صدا ندارد"); [NSFileManager.defaultManager removeItemAtURL:video error:nil]; return; }
+    NSURL *out = TempFile(@"m4a");
+    ex.outputURL = out;
+    ex.outputFileType = AVFileTypeAppleM4A;
+    [ex exportAsynchronouslyWithCompletionHandler:^{
+        [NSFileManager.defaultManager removeItemAtURL:video error:nil];
+        if (ex.status == AVAssetExportSessionStatusCompleted) done(out);
+        else Toast([NSString stringWithFormat:@"خطا: %@", ex.error.localizedDescription ?: @"audio"]);
+    }];
+}
+
+static void DeliverVideo(AVPlayerItem *item, I6Deliver how) {
+    ObtainVideoFile(item, ^(NSURL *file) {
+        if (how == I6DeliverPhotos) SaveFileToPhotos(file, YES);
+        else if (how == I6DeliverShare) ShareFile(file);
+        else ExtractAudio(file, ^(NSURL *a) { ShareFile(a); });
+    });
+}
+
+static void DeliverImage(UIImage *img, I6Deliver how) {
+    if (how == I6DeliverAudio) { Toast(@"این پست ویدیو نیست"); return; }
     NSData *d = UIImageJPEGRepresentation(img, 1.0);
     if (!d) { Toast(@"این عکس قابل ذخیره نیست"); return; }
     NSURL *tmp = TempFile(@"jpg");
     [d writeToURL:tmp atomically:YES];
-    SaveFileToPhotos(tmp, NO);
+    if (how == I6DeliverShare) ShareFile(tmp); else SaveFileToPhotos(tmp, NO);
 }
+
+static void SaveVideo(AVPlayerItem *item) { DeliverVideo(item, I6DeliverPhotos); }
+static void SaveImage(UIImage *img) { DeliverImage(img, I6DeliverPhotos); }
 
 #pragma mark - Story helpers (found by class-name fragments, so they survive renames like Legacy/V2)
 
@@ -405,6 +447,193 @@ static UIControl *StoryLikeButton(void) {
         if (LabelMeansLike(c.accessibilityLabel) || LabelMeansLike(c.accessibilityIdentifier)) return c;
     }
     return nil;
+}
+
+#pragma mark - Download button (reels / posts / stories)
+
+typedef NS_ENUM(int, I6BtnKind) { I6BtnReel, I6BtnFeed, I6BtnStory };
+
+static BOOL CenterOnScreen(UIView *v) {
+    if (!v.window || v.hidden || v.alpha < 0.05) return NO;
+    CGRect r = [v convertRect:v.bounds toView:nil];
+    CGRect w = v.window.bounds;
+    return CGRectContainsPoint(w, CGPointMake(CGRectGetMidX(r), MIN(MAX(CGRectGetMidY(r), 1), w.size.height - 1)))
+        && CGRectIntersectsRect(r, w);
+}
+
+static void CollectPlayers(CALayer *l, NSMutableArray *out) {
+    if (l.hidden) return;
+    if ([l isKindOfClass:AVPlayerLayer.class] && ((AVPlayerLayer *)l).player.currentItem) [out addObject:l];
+    for (CALayer *s in l.sublayers) CollectPlayers(s, out);
+}
+
+static CGFloat AreaOnWindow(CGRect r, UIWindow *w) {
+    CGRect i = CGRectIntersection(r, w.bounds);
+    return CGRectIsNull(i) ? 0 : i.size.width * i.size.height;
+}
+
+// The views that belong to the same reel / post / story as the button
+static NSArray<UIView *> *MediaRoots(UIView *btn, I6BtnKind kind) {
+    UIWindow *w = btn.window;
+    if (!w) return @[];
+    if (kind == I6BtnFeed) {
+        // IGListKit: one post = one section split into cells (header, media, buttons, caption…)
+        UICollectionViewCell *cell = nil; UICollectionView *cv = nil;
+        for (UIView *v = btn; v; v = v.superview) {
+            if (!cell && [v isKindOfClass:UICollectionViewCell.class]) cell = (UICollectionViewCell *)v;
+            else if (cell && [v isKindOfClass:UICollectionView.class]) { cv = (UICollectionView *)v; break; }
+        }
+        NSIndexPath *ip = cell && cv ? [cv indexPathForCell:cell] : nil;
+        if (ip) {
+            NSMutableArray *out = [NSMutableArray array];
+            for (UICollectionViewCell *c in cv.visibleCells)
+                if ([cv indexPathForCell:c].section == ip.section) [out addObject:c];
+            if (out.count) return out;
+        }
+    }
+    // Reels / stories: climb until the view covers (almost) the whole screen
+    UIView *v = btn.superview;
+    while (v.superview && v.bounds.size.height < w.bounds.size.height * 0.85) v = v.superview;
+    if (kind == I6BtnReel) {
+        for (UIView *a = btn.superview; a; a = a.superview)
+            if ([a isKindOfClass:UICollectionViewCell.class]) return @[a];
+    }
+    return v ? @[v] : @[];
+}
+
+static AVPlayerItem *BestVideo(NSArray<UIView *> *roots) {
+    UIWindow *w = roots.firstObject.window;
+    NSMutableArray *players = [NSMutableArray array];
+    for (UIView *r in roots) CollectPlayers(r.layer, players);
+    AVPlayerLayer *best = nil; CGFloat bestA = 0;
+    for (AVPlayerLayer *l in players) {
+        CGFloat a = AreaOnWindow([l convertRect:l.bounds toLayer:w.layer], w);
+        if (a > bestA) { bestA = a; best = l; }
+    }
+    return bestA > 0 ? best.player.currentItem : nil;
+}
+
+static UIImage *BestImage(NSArray<UIView *> *roots) {
+    UIWindow *w = roots.firstObject.window;
+    UIImageView *best = nil; CGFloat bestA = 0;
+    for (UIView *r in roots) for (UIView *v in AllSubviews(r, 14)) {
+        if (![v isKindOfClass:UIImageView.class] || !CenterOnScreen(v)) continue;
+        UIImage *img = ((UIImageView *)v).image;
+        if (!img || MIN(v.bounds.size.width, v.bounds.size.height) < 120) continue; // skip avatars and icons
+        CGFloat a = AreaOnWindow([v convertRect:v.bounds toView:nil], w);
+        if (a > bestA) { bestA = a; best = (UIImageView *)v; }
+    }
+    return best.image;
+}
+
+static NSString *BestCaption(NSArray<UIView *> *roots) {
+    NSString *best = nil;
+    for (UIView *r in roots) for (UIView *v in AllSubviews(r, 16)) {
+        NSString *t = nil;
+        if ([v isKindOfClass:UILabel.class]) t = ((UILabel *)v).text;
+        else if ([v isKindOfClass:UITextView.class]) t = ((UITextView *)v).text;
+        if (!t.length) t = v.accessibilityLabel;
+        if (t.length > best.length) best = t;
+    }
+    return best;
+}
+
+static void RunDownload(UIView *btn, I6BtnKind kind, I6Deliver how) {
+    NSArray *roots = MediaRoots(btn, kind);
+    AVPlayerItem *video = BestVideo(roots);
+    if (video) { DeliverVideo(video, how); return; }
+    UIImage *img = BestImage(roots);
+    if (img) { DeliverImage(img, how); return; }
+    Toast(@"عکس یا ویدیویی پیدا نشد");
+}
+
+static UIButton *MakeDownloadButton(I6BtnKind kind) {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:(kind == I6BtnFeed ? 22 : 25) weight:UIImageSymbolWeightRegular];
+    [b setImage:[UIImage systemImageNamed:@"arrow.down.circle" withConfiguration:cfg] forState:UIControlStateNormal];
+    b.tintColor = kind == I6BtnFeed ? UIColor.labelColor : UIColor.whiteColor;
+    if (kind != I6BtnFeed) {
+        b.layer.shadowColor = UIColor.blackColor.CGColor;
+        b.layer.shadowOpacity = 0.45;
+        b.layer.shadowRadius = 3;
+        b.layer.shadowOffset = CGSizeZero;
+    }
+    b.accessibilityLabel = @"6itoonGram download";
+    __weak UIButton *wb = b;
+    void (^go)(I6Deliver) = ^(I6Deliver how) { UIButton *s = wb; if (s) RunDownload(s, kind, how); };
+    NSMutableArray *items = [NSMutableArray arrayWithArray:@[
+        [UIAction actionWithTitle:@"دانلود کنید" image:[UIImage systemImageNamed:@"arrow.down.to.line"] identifier:nil handler:^(UIAction *a) { go(I6DeliverPhotos); }],
+        [UIAction actionWithTitle:@"دانلود و اشتراک‌گذاری" image:[UIImage systemImageNamed:@"square.and.arrow.up"] identifier:nil handler:^(UIAction *a) { go(I6DeliverShare); }],
+        [UIAction actionWithTitle:@"دانلود فایل صوتی" image:[UIImage systemImageNamed:@"music.note"] identifier:nil handler:^(UIAction *a) { go(I6DeliverAudio); }],
+    ]];
+    if (kind != I6BtnStory) {
+        [items addObject:[UIAction actionWithTitle:@"کپی کپشن" image:[UIImage systemImageNamed:@"text.quote"] identifier:nil handler:^(UIAction *a) {
+            UIButton *s = wb; if (!s) return;
+            NSString *t = BestCaption(MediaRoots(s, kind));
+            if (t.length) { UIPasteboard.generalPasteboard.string = t; Toast(@"کپشن کپی شد"); }
+            else Toast(@"کپشنی پیدا نشد");
+        }]];
+    }
+    b.menu = [UIMenu menuWithTitle:@"6itoonGram" children:items];
+    b.showsMenuAsPrimaryAction = YES;
+    return b;
+}
+
+static char kI6BtnKey;
+
+static void LayoutDownloadButton(UIView *host, I6BtnKind kind) {
+    UIButton *b = objc_getAssociatedObject(host, &kI6BtnKey);
+    if (!Pref(kDLButton)) { b.hidden = YES; return; }
+    UIView *parent = kind == I6BtnFeed ? host : host.superview;
+    if (!parent || host.bounds.size.width < 1) return;
+    if (!b) { b = MakeDownloadButton(kind); objc_setAssociatedObject(host, &kI6BtnKey, b, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    if (b.superview != parent) [parent addSubview:b];
+    b.hidden = NO;
+    BOOL rtl = host.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+    CGRect f = host.frame;
+    switch (kind) {
+        case I6BtnReel:   // above the like / comment / share column
+            b.frame = CGRectMake(CGRectGetMidX(f) - 22, CGRectGetMinY(f) - 50, 44, 44); break;
+        case I6BtnStory:  // above the reply bar, on the side of the like button
+            b.frame = CGRectMake(rtl ? CGRectGetMinX(f) + 8 : CGRectGetMaxX(f) - 52, CGRectGetMinY(f) - 50, 44, 44); break;
+        case I6BtnFeed: { // inside the like / comment / share bar, next to the save button
+            CGFloat h = host.bounds.size.height, wdt = host.bounds.size.width;
+            b.frame = CGRectMake(rtl ? 50 : wdt - 94, (h - 44) / 2, 44, 44); break;
+        }
+    }
+    [parent bringSubviewToFront:b];
+}
+
+static BOOL NameIs(const char *name, const char *want) {
+    if (!strcmp(name, want)) return YES;
+    size_t n = strlen(name), k = strlen(want);  // Swift-mangled: _TtC<module><len><name>
+    return !strncmp(name, "_TtC", 4) && n > k && !strcmp(name + n - k, want);
+}
+
+static void MaybeHookLayout(Class cls, const char *name) {
+    int kind;
+    if (NameIs(name, "IGSundialViewerVerticalUFI")) kind = I6BtnReel;
+    else if (NameIs(name, "IGUFIButtonBarView")) kind = I6BtnFeed;
+    else if (NameIs(name, "IGStoryFullscreenDefaultFooterView")) kind = I6BtnStory;
+    else return;
+
+    SEL sel = @selector(layoutSubviews);
+    Method own = NULL;
+    unsigned mc = 0;
+    Method *ms = class_copyMethodList(cls, &mc);
+    for (unsigned i = 0; i < mc; i++) if (method_getName(ms[i]) == sel) own = ms[i];
+    free(ms);
+    IMP orig = own ? method_getImplementation(own) : NULL;
+    Class sup = class_getSuperclass(cls);
+    id block = ^(UIView *self) {
+        IMP o = orig ?: class_getMethodImplementation(sup, sel);
+        ((void (*)(id, SEL))o)(self, sel);
+        LayoutDownloadButton(self, (I6BtnKind)kind);
+    };
+    IMP imp = imp_implementationWithBlock(block);
+    if (own) method_setImplementation(own, imp);
+    else class_addMethod(cls, sel, imp, "v@:");
+    [gHookLog addObject:[NSString stringWithFormat:@"%@  -[%s layoutSubviews]", kDLButton, name]];
 }
 
 #pragma mark - Settings screen
@@ -688,7 +917,8 @@ static NSUInteger HookCount(NSString *key) {
 
     I6Row *media = Menu(@"قرقره‌ها و پست‌ها", @"دانلود عکس، ویدیو، ریلز و استوری", @"play.rectangle", ^NSArray *{
         return @[@[@"", @[
-            Toggle(@"دانلود", @"دو انگشت را روی عکس یا ویدیو نگه دار", @"arrow.down.circle", kDownload),
+            Toggle(@"دکمه دانلود", [NSString stringWithFormat:@"دکمه ⬇︎ روی ریلز، پست و استوری · %lu هوک فعال", (unsigned long)HookCount(kDLButton)], @"arrow.down.circle", kDLButton),
+            Toggle(@"دانلود با دو انگشت", @"دو انگشت را روی عکس یا ویدیو نگه دار", @"hand.tap", kDownload),
         ], @"ویدیوهایی که به‌صورت تکه‌تکه (DASH) پخش می‌شوند ممکن است ذخیره نشوند."]];
     });
 
@@ -724,7 +954,7 @@ static NSUInteger HookCount(NSString *key) {
             Toast(@"کپی شد");
         });
         I6Row *reset = Action(@"بازگردانی تنظیمات پیش‌فرض", nil, @"arrow.counterclockwise", ^(UIViewController *from) {
-            for (NSString *k in @[kSeenDM, kSeenStory, kHideTyping, kConfLike, kConfFollow, kDownload])
+            for (NSString *k in @[kSeenDM, kSeenStory, kHideTyping, kConfLike, kConfFollow, kDownload, kDLButton])
                 [NSUserDefaults.standardUserDefaults removeObjectForKey:k];
             [(I6SettingsVC *)from reload];
             Toast(@"تنظیمات بازگردانی شد");
