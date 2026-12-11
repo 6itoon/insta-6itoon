@@ -1,4 +1,4 @@
-name: Build insta 6itoon
+name: Build 6itoonGram
 
 on:
   push:
@@ -21,25 +21,25 @@ jobs:
           xcrun -sdk iphoneos clang -arch arm64 -isysroot "$SDK" \
             -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -O2 \
             -framework Foundation -framework UIKit -framework Photos -framework AVFoundation -framework CoreGraphics \
-            -install_name @rpath/insta6itoon.dylib \
-            -o insta6itoon.dylib Tweak.m
-          ldid -S insta6itoon.dylib 2>/dev/null || codesign -f -s - insta6itoon.dylib
-          file insta6itoon.dylib
+            -install_name @rpath/6itoonGram.dylib \
+            -o 6itoonGram.dylib Tweak.m
+          ldid -S 6itoonGram.dylib 2>/dev/null || codesign -f -s - 6itoonGram.dylib
+          file 6itoonGram.dylib
 
       - uses: actions/upload-artifact@v4
         with:
-          name: insta6itoon-dylib
-          path: insta6itoon.dylib
+          name: 6itoonGram-dylib
+          path: 6itoonGram.dylib
 
       - name: Inject into IPA (optional)
         if: ${{ github.event.inputs.ipa_url != '' }}
         run: |
           pip3 install --break-system-packages https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
           curl -L -o Instagram.ipa "${{ github.event.inputs.ipa_url }}"
-          cyan -i Instagram.ipa -o Instagram-6itoon.ipa -f insta6itoon.dylib -n "Instagram 6itoon"
+          cyan -i Instagram.ipa -o 6itoonGram.ipa -f 6itoonGram.dylib -n "6itoonGram"
 
       - uses: actions/upload-artifact@v4
         if: ${{ github.event.inputs.ipa_url != '' }}
         with:
-          name: Instagram-6itoon-ipa
-          path: Instagram-6itoon.ipa
+          name: 6itoonGram-ipa
+          path: 6itoonGram.ipa
