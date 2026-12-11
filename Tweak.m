@@ -21,6 +21,9 @@ static NSString *const kSeenStory = @"i6_hide_seen_story";
 static NSString *const kConfLike  = @"i6_confirm_like";
 static NSString *const kConfFollow= @"i6_confirm_follow";
 static NSString *const kDownload  = @"i6_download";
+static NSString *const kHideTyping= @"i6_hide_typing";
+
+static BOOL gBypassConfirm = NO; // set while the tweak itself presses a button
 
 static BOOL Pref(NSString *key) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
@@ -116,6 +119,7 @@ static void InstallHook(Class cls, Method m, HookSpec spec) {
     id block = ^uintptr_t(id self, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, uintptr_t f) {
         if (!Pref(pref)) return orig(self, sel, a, b, c, d, e, f);
         if (kind == HookNoop || kind == HookReturnNo) return 0;
+        if (gBypassConfirm) return orig(self, sel, a, b, c, d, e, f);
 
         // HookConfirm: keep objects alive until the user answers
         RetainArgs(objMask, a, b, c, d, e, f);
@@ -134,6 +138,27 @@ static void InstallHook(Class cls, Method m, HookSpec spec) {
     };
     method_setImplementation(m, imp_implementationWithBlock(block));
     [gHookLog addObject:[NSString stringWithFormat:@"%s  -[%s %s]", pref.UTF8String, class_getName(cls), sel_getName(sel)]];
+}
+
+static BOOL HasAny(const char *s, const char *const *words) {
+    for (; *words; words++) if (strstr(s, *words)) return YES;
+    return NO;
+}
+
+static NSString *GhostPrefForSelector(const char *sel, const char *cls) {
+    static const char *const seenVerbs[] = {"markSeen", "MarkSeen", "markAsSeen", "MarkAsSeen", "markItemSeen",
+        "sendSeen", "SendSeen", "reportSeen", "ReportSeen", "uploadSeen", "UploadSeen", "flushSeen", "FlushSeen",
+        "sendReadReceipt", "SendReadReceipt", NULL};
+    static const char *const typingVerbs[] = {"sendTypingStatus", "SendTypingStatus", "sendTypingIndicator",
+        "SendTypingIndicator", "sendIsTyping", "SendIsTyping", NULL};
+    static const char *const skip[] = {"Local", "local", "Cache", "cache", "should", "Should", "did", "Did", NULL};
+    if (HasAny(sel, skip)) return nil;
+    if (HasAny(sel, typingVerbs)) return kHideTyping;
+    if (HasAny(sel, seenVerbs)) {
+        if (strstr(cls, "Story") || strstr(cls, "Reel")) return kSeenStory;
+        return kSeenDM;
+    }
+    return nil;
 }
 
 static void InstallAllHooks(void) {
@@ -175,9 +200,18 @@ static void InstallAllHooks(void) {
         Method *methods = class_copyMethodList(cls, &mc);
         for (unsigned k = 0; k < mc; k++) {
             SEL s = method_getName(methods[k]);
+            BOOL matched = NO;
             for (int i = 0; i < N_SPECS; i++) {
                 if (s != sels[i]) continue;
                 HookSpec sp = specs[i]; sp.pref = PREF_FOR(i);
+                InstallHook(cls, methods[k], sp);
+                matched = YES;
+            }
+            if (matched) continue;
+            // Stronger ghost mode: catch any void "send/mark/report seen" or "send typing" method by name
+            NSString *pref = GhostPrefForSelector(sel_getName(s), class_getName(cls));
+            if (pref) {
+                HookSpec sp = {sel_getName(s), HookNoop, pref, NULL};
                 InstallHook(cls, methods[k], sp);
             }
         }
@@ -255,7 +289,85 @@ static void SaveImage(UIImage *img) {
     SaveFileToPhotos(tmp, NO);
 }
 
+#pragma mark - Story helpers (found by class-name fragments, so they survive renames like Legacy/V2)
+
+static UIWindow *KeyWindow(void) {
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) return w;
+    }
+    return nil;
+}
+
+static BOOL OnScreen(UIView *v) {
+    if (!v.window || v.hidden || v.alpha < 0.05) return NO;
+    CGRect r = [v convertRect:v.bounds toView:nil];
+    CGFloat mid = CGRectGetMidX(v.window.bounds); // only the story page that is centered on screen
+    return r.origin.x < mid && CGRectGetMaxX(r) > mid && CGRectIntersectsRect(r, v.window.bounds);
+}
+
+static UIView *FindView(UIView *root, NSString *classFragment) {
+    if ([NSStringFromClass(root.class) containsString:classFragment] && OnScreen(root)) return root;
+    for (UIView *s in root.subviews) { UIView *f = FindView(s, classFragment); if (f) return f; }
+    return nil;
+}
+
+static NSArray<UILabel *> *Labels(UIView *root) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (UIView *v in AllSubviews(root, 12))
+        if ([v isKindOfClass:UILabel.class] && !v.hidden && ((UILabel *)v).text.length) [out addObject:v];
+    [out sortUsingComparator:^NSComparisonResult(UILabel *x, UILabel *y) {
+        CGFloat ax = [x convertPoint:CGPointZero toView:nil].x, bx = [y convertPoint:CGPointZero toView:nil].x;
+        return ax < bx ? NSOrderedAscending : ax > bx ? NSOrderedDescending : NSOrderedSame;
+    }];
+    return out;
+}
+
+static UIView *StoryHeader(void) {
+    UIWindow *w = KeyWindow();
+    return w ? FindView(w, @"StoryFullscreenHeader") : nil;
+}
+
+// Username shown in the story header (left-most label)
+static NSString *CurrentStoryUser(void) {
+    UIView *h = StoryHeader();
+    return h ? Labels(h).firstObject.text : nil;
+}
+
+// Identifies the story item currently shown: username + every header label (time, music, etc.)
+static NSString *CurrentStoryKey(void) {
+    UIView *h = StoryHeader();
+    if (!h) return nil;
+    return [[Labels(h) valueForKey:@"text"] componentsJoinedByString:@"|"];
+}
+
+static BOOL LabelMeansLike(NSString *l) {
+    l = l.lowercaseString;
+    if (!l.length) return NO;
+    for (NSString *no in @[@"unlike", @"liked", @"لغو", @"برداشتن", @"پسندیده", @"لایک شده"]) if ([l containsString:no]) return NO;
+    for (NSString *yes in @[@"like", @"لایک", @"پسند"]) if ([l containsString:yes]) return YES;
+    return NO;
+}
+
+static UIControl *StoryLikeButton(void) {
+    UIWindow *w = KeyWindow();
+    UIView *footer = w ? (FindView(w, @"StoryFullscreenDefaultFooter") ?: FindView(w, @"StoryFullscreenFooter")) : nil;
+    if (!footer) return nil;
+    for (UIView *v in AllSubviews(footer, 12)) {
+        if (![v isKindOfClass:UIControl.class] || v.hidden || !v.userInteractionEnabled) continue;
+        UIControl *c = (UIControl *)v;
+        if (c.isSelected) continue;
+        if (LabelMeansLike(c.accessibilityLabel) || LabelMeansLike(c.accessibilityIdentifier)) return c;
+    }
+    return nil;
+}
+
 @interface I6Handler : NSObject <UIGestureRecognizerDelegate>
+@property (nonatomic, copy) NSString *likeTarget;
+@property (nonatomic, strong) NSTimer *likeTimer;
+@property (nonatomic, strong) NSMutableSet<NSString *> *likedKeys;
+@property (nonatomic) int likeMisses;
+@property (nonatomic) int likeCount;
 @end
 
 @implementation I6Handler
@@ -293,6 +405,66 @@ static void SaveImage(UIImage *img) {
     [vc presentViewController:a animated:YES completion:nil];
 }
 
+#pragma mark Story like (manual, only the person you are watching)
+
+- (void)startStoryLike:(NSString *)user {
+    self.likeTarget = user;
+    self.likedKeys = [NSMutableSet set];
+    self.likeMisses = 0;
+    self.likeCount = 0;
+    [self.likeTimer invalidate];
+    self.likeTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(storyLikeTick) userInfo:nil repeats:YES];
+    Toast([NSString stringWithFormat:@"لایک استوری‌های %@ شروع شد", user]);
+}
+
+- (void)stopStoryLike:(NSString *)why {
+    [self.likeTimer invalidate];
+    self.likeTimer = nil;
+    if (self.likeTarget) Toast([NSString stringWithFormat:@"%@ — %d استوری لایک شد", why, self.likeCount]);
+    self.likeTarget = nil;
+}
+
+- (void)storyLikeTick {
+    UIViewController *top = TopVC();
+    if ([top isKindOfClass:UIAlertController.class]) return; // our own alert is open
+    NSString *user = CurrentStoryUser();
+    if (!user) { if (++self.likeMisses >= 3) [self stopStoryLike:@"از استوری خارج شدی"]; return; }
+    self.likeMisses = 0;
+    if (![user isEqualToString:self.likeTarget]) { [self stopStoryLike:@"استوری‌های این نفر تمام شد"]; return; }
+
+    NSString *key = CurrentStoryKey();
+    if (!key || [self.likedKeys containsObject:key]) return; // never press twice on the same item
+    UIControl *btn = StoryLikeButton();
+    if (!btn) return;
+    [self.likedKeys addObject:key];
+    gBypassConfirm = YES;
+    [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+    gBypassConfirm = NO;
+    self.likeCount++;
+}
+
+#pragma mark User search
+
+- (void)showUserSearch {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"جستجوی کاربر" message:@"یوزرنیم را بنویس" preferredStyle:UIAlertControllerStyleAlert];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *t) {
+        t.placeholder = @"username";
+        t.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        t.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [a addAction:[UIAlertAction actionWithTitle:@"باز کردن" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        NSString *u = [a.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" @"]];
+        if (!u.length) return;
+        NSString *enc = [u stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet];
+        NSURL *url = [NSURL URLWithString:[@"instagram://user?username=" stringByAppendingString:enc]];
+        [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL ok) {
+            if (!ok) Toast(@"باز نشد");
+        }];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"لغو" style:UIAlertActionStyleCancel handler:nil]];
+    [TopVC() presentViewController:a animated:YES completion:nil];
+}
+
 #pragma mark Settings
 
 - (void)onSettings:(UITapGestureRecognizer *)g {
@@ -303,6 +475,7 @@ static void SaveImage(UIImage *img) {
 - (void)showSettings {
     NSArray *items = @[@[kSeenDM, @"مخفی کردن Seen دایرکت"], @[kSeenStory, @"مخفی کردن Seen استوری"],
                        @[kConfLike, @"تأیید قبل از لایک"], @[kConfFollow, @"تأیید قبل از فالو"],
+                       @[kHideTyping, @"مخفی کردن «در حال نوشتن…»"],
                        @[kDownload, @"دانلود با لمس طولانی دو انگشتی"]];
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"insta 6itoon"
         message:[NSString stringWithFormat:@"%lu هوک فعال شد", (unsigned long)gHookLog.count]
@@ -315,6 +488,22 @@ static void SaveImage(UIImage *img) {
             [self showSettings];
         }]];
     }
+    // Story tools
+    if (self.likeTarget) {
+        [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"⏹ توقف لایک استوری‌های %@", self.likeTarget] style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+            [self stopStoryLike:@"متوقف شد"];
+        }]];
+    } else {
+        NSString *user = CurrentStoryUser();
+        if (user.length) {
+            [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"❤️ لایک همه استوری‌های %@", user] style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+                [self startStoryLike:user];
+            }]];
+        }
+    }
+    [a addAction:[UIAlertAction actionWithTitle:@"🔎 جستجو و باز کردن پروفایل" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        [self showUserSearch];
+    }]];
     [a addAction:[UIAlertAction actionWithTitle:@"کپی لیست هوک‌ها (برای عیب‌یابی)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
         UIPasteboard.generalPasteboard.string = gHookLog.count ? [gHookLog componentsJoinedByString:@"\n"] : @"(no hooks attached)";
         Toast(@"کپی شد");
