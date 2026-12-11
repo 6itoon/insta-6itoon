@@ -9,6 +9,9 @@ on:
         required: false
         default: ""
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-latest
@@ -43,3 +46,24 @@ jobs:
         with:
           name: 6itoonGram-ipa
           path: 6itoonGram.ipa
+
+      - name: Read version
+        id: ver
+        run: echo "v=$(grep -m1 'define I6_VERSION' Tweak.m | sed -E 's/.*@"([^"]+)".*/\1/')" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.v }}-build${{ github.run_number }}
+          name: 6itoonGram ${{ steps.ver.outputs.v }} (build ${{ github.run_number }})
+          make_latest: true
+          body: |
+            6itoonGram ${{ steps.ver.outputs.v }}
+            Commit: ${{ github.sha }}
+
+            ${{ github.event.head_commit.message }}
+          files: |
+            6itoonGram.dylib
+            6itoonGram.ipa
+          fail_on_unmatched_files: false
